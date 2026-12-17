@@ -1,0 +1,20 @@
+{
+  "name": "mouse_trail_1",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "vite": "^8.3.6"
+  },
+  "dependencies": {
+    "@types/three": "^0.187.0",
+    "three": "^0.187.0",
+    "tsl": "^1.1.0",
+    "webgpu": "^0.6.2"
+  }
+}
