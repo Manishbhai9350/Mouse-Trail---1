@@ -21,7 +21,10 @@ import {
   If,
   instancedArray,
   instanceIndex,
+  texture,
+  dot,
 } from "three/tsl";
+import { SetupMouseCanvas } from "./mouse";
 
 const canvas = document.querySelector("canvas");
 
@@ -38,11 +41,19 @@ if (!canvas) {
   document.body.appendChild(renderer.domElement);
 }
 
+const MouseSystem = SetupMouseCanvas();
+
+// document.body.appendChild(MouseSystem.canvas)
+// MouseSystem.canvas.classList.add("mouse-canvas")
+
 // 2. Uniforms (using clean u-prefix convention)
 const uTime = uniform(0);
 const uResolution = uniform(
   new THREE.Vector2(window.innerWidth, window.innerHeight),
 );
+
+const uMouseTex = texture(MouseSystem.texture);
+
 const uMouse = uniform(new THREE.Vector2(0.5, 0.5));
 const uMousePrev = uniform(new THREE.Vector2(0.5, 0.5));
 const uMouseDelta = uniform(new THREE.Vector2(0, 0));
@@ -54,8 +65,8 @@ const uDecay = uniform(0.006);
 const uBacktrackThreshold = uniform(0.22);
 const uBacktrackRate = uniform(0.032);
 
-const GRID_W = 128;
-const GRID_H = 128;
+const GRID_W = 512;
+const GRID_H = 512;
 const CELL_COUNT = GRID_W * GRID_H;
 
 // 3. Ping-Pong GPU Storage Buffers
@@ -99,88 +110,40 @@ const makeFieldKernel = (dIn, iIn, pIn, dOut, iOut, pOut) =>
       float(gy).add(0.5).div(float(GRID_H)),
     ).toVar("cellUv");
 
-    const dir = dIn.element(i).toVar("dir");
-    const intensity = iIn.element(i).toVar("intensity");
-    const phase = pIn.element(i).toVar("phase");
+    // sampling neighbours
+    const nLeft = toIndex(gx.sub(int(1)), gy);
+    const nRight = toIndex(gx.add(int(1)), gy);
+    const nDown = toIndex(gx, gy.sub(int(1)));
+    const nUp = toIndex(gx, gy.add(int(1)));
+    const nDownLeft = toIndex(gx.sub(int(1)), gy.sub(int(1)));
+    const nDownRight = toIndex(gx.add(int(1)), gy.sub(int(1)));
+    const nUpLeft = toIndex(gx.sub(int(1)), gy.add(int(1)));
+    const nUpRight = toIndex(gx.add(int(1)), gy.add(int(1)));
 
-    // 1. Outward emission / spread from 4-way neighbors
-    const nLeft = iIn.element(toIndex(gx.sub(1), gy));
-    const nRight = iIn.element(toIndex(gx.add(1), gy));
-    const nDown = iIn.element(toIndex(gx, gy.sub(1)));
-    const nUp = iIn.element(toIndex(gx, gy.add(1)));
+    const brush = uMouseTex.sample(cellUv).r.toVar("brush");
 
-    const dLeft = dIn.element(toIndex(gx.sub(1), gy));
-    const dRight = dIn.element(toIndex(gx.add(1), gy));
-    const dDown = dIn.element(toIndex(gx, gy.sub(1)));
-    const dUp = dIn.element(toIndex(gx, gy.add(1)));
+    const currentDir = dIn.element(i);
+    const intenstiy = iIn.element(i);
+    const phase = pIn.element(i);
 
-    const neighborAvg = nLeft
-      .add(nRight)
-      .add(nDown)
-      .add(nUp)
-      .mul(0.25)
-      .toVar("neighborAvg");
-
-    const spreadGain = max(float(0.0), neighborAvg.sub(intensity))
-      .mul(uSpread)
-      .toVar("spreadGain");
-
-    const maxN1 = max(nLeft, nRight);
-    const maxN2 = max(nDown, nUp);
-    const bestDir = select(
-      maxN1.greaterThan(maxN2),
-      select(nLeft.greaterThan(nRight), dLeft, dRight),
-      select(nDown.greaterThan(nUp), dDown, dUp),
-    );
-
-    If(spreadGain.greaterThan(0.0001), () => {
-      intensity.addAssign(spreadGain);
-      dir.assign(mix(dir, bestDir, 0.55));
-      phase.assign(1.0);
-    });
-
-    // 2. Thin lighter-nib capture within uRadius (overwrites active state on movement)
-    const aspect = uResolution.x.div(uResolution.y);
-    const toCell = cellUv.sub(uMouse).toVar("toCell");
-    const distVec = vec2(toCell.x.mul(aspect), toCell.y);
-    const dist = length(distVec).toVar("dist");
-
-    const falloff = float(1.0)
-      .sub(smoothstep(0.0, uRadius, dist))
-      .toVar("falloff");
+    // Direction comparison (guard zero-length delta)
     const speed = length(uMouseDelta).toVar("speed");
+    const mouseDir = select(
+      speed.greaterThan(0.0001),
+      normalize(uMouseDelta),
+      vec2(0.0, 0.0),
+    ).toVar("mouseDir");
 
-    If(falloff.greaterThan(0.001).and(speed.greaterThan(0.0001)), () => {
-      const moveDir = normalize(uMouseDelta);
-      dir.assign(moveDir);
-      intensity.assign(
-        max(intensity, clamp(falloff.mul(speed.mul(22.0)), 0.0, 1.0)),
-      );
+    const alignment = dot(mouseDir, currentDir).toVar("alignment");
+
+    If(brush.greaterThan(0.05), () => {
+      currentDir.assign(mouseDir);
+      intenstiy.assign(max(intenstiy, brush));
       phase.assign(1.0);
     });
 
-    // 3. Decay intensity over time
-    intensity.subAssign(uDecay);
-
-    // 4. Below uBacktrackThreshold: flip to backtrack/undo (-1.0) and shrink
-    If(
-      intensity.lessThan(uBacktrackThreshold).and(intensity.greaterThan(0.0)),
-      () => {
-        phase.assign(-1.0);
-        dir.assign(dir.negate());
-        intensity.subAssign(uBacktrackRate);
-      },
-    );
-
-    // 5. Reset once shrunk all the way back to 0
-    If(intensity.lessThanEqual(0.0), () => {
-      intensity.assign(0.0);
-      phase.assign(1.0);
-      dir.assign(vec2(0.0, 0.0));
-    });
-
-    dOut.element(i).assign(dir);
-    iOut.element(i).assign(intensity);
+    dOut.element(i).assign(currentDir);
+    iOut.element(i).assign(intenstiy.mul(.96));
     pOut.element(i).assign(phase);
   })().compute(CELL_COUNT);
 
@@ -198,35 +161,11 @@ const renderPattern = Fn(() => {
   const cellIndex = gy.mul(int(GRID_W)).add(gx);
 
   const cellDir = dirB.element(cellIndex).toVar("cellDir");
-  const cellIntensity = intB.element(cellIndex).toVar("cellIntensity");
-  const cellPhase = phaseB.element(cellIndex).toVar("cellPhase");
 
-  const signedEffect = cellIntensity.mul(cellPhase).toVar("signedEffect");
-  const warpedUv = st
-    .sub(cellDir.mul(signedEffect).mul(0.08))
-    .toVar("warpedUv");
+  const sampledMouse = uMouseTex.sample(uv());
+  const sampledIntenstiy = intB.element(cellIndex).toVar("intensity");
 
-  const gridScale = float(18.0);
-  const gridUv = fract(warpedUv.mul(gridScale)).sub(0.5);
-  const line = max(abs(gridUv.x), abs(gridUv.y));
-  const gridMask = smoothstep(0.46, 0.49, line);
-
-  const baseColor = vec3(0.05, 0.06, 0.09);
-  const lineColor = vec3(0.2, 0.35, 0.55);
-  const forwardColor = vec3(0.25, 0.9, 0.85);
-  const backtrackColor = vec3(0.95, 0.45, 0.25);
-
-  const activeTint = select(
-    cellPhase.greaterThan(0.0),
-    forwardColor,
-    backtrackColor,
-  );
-  const color = mix(baseColor, lineColor, gridMask).toVar("color");
-  color.assign(
-    mix(color, activeTint, clamp(cellIntensity, 0.0, 1.0).mul(0.75)),
-  );
-
-  return vec4(color, 1.0);
+  return vec4(sampledIntenstiy,0.0, 0.0, 1.0);
 });
 
 material.colorNode = renderPattern();
@@ -256,7 +195,7 @@ window.addEventListener("resize", () => {
 
 // 8. Animation Loop
 const clock = new THREE.Clock();
-let frameCount = 0;
+let swap = true;
 
 renderer.init().then(async () => {
   await renderer.computeAsync(computeInit);
@@ -264,17 +203,19 @@ renderer.init().then(async () => {
   const animate = () => {
     uTime.value = clock.getElapsedTime();
 
+    MouseSystem.update(clock.getDelta());
+
     uMousePrev.value.copy(uMouse.value);
     uMouse.value.copy(mouseTarget);
     uMouseDelta.value.subVectors(uMouse.value, uMousePrev.value);
 
     // Alternate A -> B and B -> A each frame
-    if (frameCount % 2 === 0) {
+    if (swap) {
       renderer.compute(computeStepA);
     } else {
       renderer.compute(computeStepB);
     }
-    frameCount++;
+    swap = !swap;
 
     renderer.render(scene, camera);
   };
