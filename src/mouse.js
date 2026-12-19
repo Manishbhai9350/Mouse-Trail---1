@@ -1,12 +1,20 @@
 import * as THREE from "three/webgpu";
+import { uniform } from "three/tsl";
+import { NormalizeObj } from "./utils";
 
 export const SetupMouseCanvas = ({
   size = 512,
   radius = 48,
   smoothing = 14, // higher = snappier, lower = heavier lag
   radiusSmoothing = 10, // how fast radius expands/shrinks
-  motionSensitivity = 0.65, // how quickly movement hits max radius
+  motionSensitivity = 0.65, // how quickly speed maps to max radius
+  stopThreshold = 0.03, // normalized units/sec considered "stopped"
+  fadeSpeed = 12, // how fast the stamp disappears when stopped
   invertY = true, // true when feeding UV-space shaders
+  mouseUniform = uniform(new THREE.Vector2(0.5, 0.5)),
+  tangentUniform = uniform(new THREE.Vector2(0, 0)),
+  speedUniform = uniform(0),
+  activityUniform = uniform(0),
 } = {}) => {
   const canvas = document.createElement("canvas");
   canvas.width = size;
@@ -20,11 +28,48 @@ export const SetupMouseCanvas = ({
   const current = { x: 0.5, y: 0.5 };
   const prev = { x: 0.5, y: 0.5 };
   const target = { x: 0.5, y: 0.5 };
+  let direction = { x: 0, y: 0 };
   let hasMoved = false;
 
   const baseRadius = radius / 3;
   const activeRadius = (radius / 2) * 1.1; // 0.55 * radius
   let currentRadius = baseRadius;
+  let smoothedSpeed = 0;
+  let activity = 0;
+  let wasCleared = true;
+
+  let prevPx = null;
+  let prevPy = null;
+
+  const toByte = (v) =>
+    Math.round(Math.max(0, Math.min(1, v * 0.5 + 0.5)) * 255);
+
+  // R = brush mask, G = tangent.x packed [0..255], B = tangent.y packed [0..255]
+  const drawTangentStamp = (x, y, r, alpha, tangX, tangY) => {
+    const len = Math.hypot(tangX, tangY);
+    const nx = len > 1e-5 ? tangX / len : 0;
+    const ny = len > 1e-5 ? tangY / len : 0;
+
+    const gByte = toByte(nx);
+    const bByte = toByte(ny);
+
+    const drawLayer = (layerRadius, strength) => {
+      const rByte = Math.round(
+        Math.max(0, Math.min(1, strength * alpha)) * 255,
+      );
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+      ctx.fillStyle = `rgb(${rByte}, ${gByte}, ${bByte})`;
+      ctx.beginPath();
+      ctx.arc(x, y, layerRadius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    };
+
+    // Soft rim + hard core while keeping G,B tangent vectors un-corrupted
+    drawLayer(r, 0.35);
+    drawLayer(r * 0.9, 1.0);
+  };
 
   const onMouseMove = (e) => {
     const nx = e.clientX / Math.max(1, window.innerWidth);
@@ -53,38 +98,86 @@ export const SetupMouseCanvas = ({
     prev.x = current.x;
     prev.y = current.y;
 
-    // Frame-rate independent easing for pointer
     const posAlpha = 1 - Math.exp(-smoothing * clampedDt);
     current.x += (target.x - current.x) * posAlpha;
     current.y += (target.y - current.y) * posAlpha;
 
-    // Speed-driven radius: 1/3 at rest -> (1/2) * 1.1 when moving
-    const speed = Math.hypot(current.x - prev.x, current.y - prev.y) / safeDt;
-    const motionFactor = Math.min(1, speed * motionSensitivity);
-    const targetRadius =
-      baseRadius + (activeRadius - baseRadius) * motionFactor;
+    const dxNorm = current.x - prev.x;
+    const dyNorm = current.y - prev.y;
+    const instantSpeed = Math.hypot(dxNorm, dyNorm) / safeDt;
+    const speedAlpha = 1 - Math.exp(-12 * clampedDt);
+    smoothedSpeed += (instantSpeed - smoothedSpeed) * speedAlpha;
 
+    const isMoving = smoothedSpeed > stopThreshold;
+    const targetActivity = isMoving ? 1 : 0;
+    const actAlpha = 1 - Math.exp(-fadeSpeed * clampedDt);
+    activity += (targetActivity - activity) * actAlpha;
+
+    const tangY = invertY ? -dyNorm : dyNorm;
+    const tangLen = Math.hypot(dxNorm, tangY);
+    if (tangLen > 1e-6) {
+      direction = NormalizeObj({ x: dxNorm, y: tangY });
+    }
+
+    const uvY = invertY ? 1 - current.y : current.y;
+    mouseUniform.value.set(current.x, uvY);
+    tangentUniform.value.set(direction.x, direction.y);
+    speedUniform.value = smoothedSpeed;
+    activityUniform.value = activity;
+
+    const speedNorm = Math.min(1, smoothedSpeed * motionSensitivity);
+    const targetRadius = baseRadius + (activeRadius - baseRadius) * speedNorm;
     const radAlpha = 1 - Math.exp(-radiusSmoothing * clampedDt);
     currentRadius += (targetRadius - currentRadius) * radAlpha;
 
-    const px = current.x * size;
-    const py = (invertY ? 1 - current.y : current.y) * size;
-
     ctx.clearRect(0, 0, size, size);
 
-    if (!hasMoved) return;
+    if (!hasMoved || activity <= 0.01) {
+      activity = 0;
+      activityUniform.value = 0;
+      prevPx = null;
+      prevPy = null;
+      if (!wasCleared) {
+        texture.needsUpdate = true;
+        wasCleared = true;
+      }
+      return;
+    }
 
-    // Hard plateau up to 90% of currentRadius, gentle falloff from 0.9 -> 1.0
-    const grad = ctx.createRadialGradient(px, py, 0, px, py, currentRadius);
-    grad.addColorStop(0, "rgba(255, 255, 255, 1)");
-    grad.addColorStop(0.9, "rgba(255, 255, 255, 1)");
-    grad.addColorStop(0.95, "rgba(255, 255, 255, 0.35)");
-    grad.addColorStop(1, "rgba(255, 255, 255, 0)");
+    wasCleared = false;
 
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(px, py, currentRadius, 0, Math.PI * 2);
-    ctx.fill();
+    const px = current.x * size;
+    const py = uvY * size;
+
+    if (prevPx !== null && prevPy !== null) {
+      const dx = px - prevPx;
+      const dy = py - prevPy;
+      const dist = Math.hypot(dx, dy);
+
+      const fastThreshold = currentRadius * 0.35;
+      if (dist > fastThreshold) {
+        const stepSize = Math.max(1, currentRadius * 0.25);
+        const steps = Math.min(32, Math.ceil(dist / stepSize));
+
+        for (let s = 1; s < steps; s++) {
+          const t = s / steps;
+          const sx = prevPx + dx * t;
+          const sy = prevPy + dy * t;
+          drawTangentStamp(sx, sy, currentRadius, activity, dx, dy);
+        }
+      }
+    }
+
+    drawTangentStamp(
+      px,
+      py,
+      currentRadius,
+      activity,
+      direction.x,
+      direction.y,
+    );
+    prevPx = px;
+    prevPy = py;
 
     texture.needsUpdate = true;
   };
@@ -99,6 +192,11 @@ export const SetupMouseCanvas = ({
     texture,
     current,
     prev,
+    direction,
+    mouseUniform,
+    tangentUniform,
+    speedUniform,
+    activityUniform,
     update,
     discard,
   };
