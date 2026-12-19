@@ -4,10 +4,10 @@ import { NormalizeObj } from "./utils";
 
 export const SetupMouseCanvas = ({
   size = 512,
-  radius = 48,
+  radius = 100,
   smoothing = 14, // higher = snappier, lower = heavier lag
   radiusSmoothing = 10, // how fast radius expands/shrinks
-  motionSensitivity = 0.65, // how quickly speed maps to max radius
+  motionSensitivity = 1, // how quickly speed maps to max radius
   stopThreshold = 0.03, // normalized units/sec considered "stopped"
   fadeSpeed = 12, // how fast the stamp disappears when stopped
   invertY = true, // true when feeding UV-space shaders
@@ -98,7 +98,8 @@ export const SetupMouseCanvas = ({
     prev.x = current.x;
     prev.y = current.y;
 
-    const posAlpha = 1 - Math.exp(-smoothing * clampedDt);
+    // const posAlpha = 1 - Math.exp(-smoothing * clampedDt);
+    const posAlpha = .07;
     current.x += (target.x - current.x) * posAlpha;
     current.y += (target.y - current.y) * posAlpha;
 

@@ -8,12 +8,9 @@ import {
   vec4,
   float,
   int,
-  length,
-  normalize,
   max,
   clamp,
   select,
-  fract,
   sin,
   cos,
   If,
@@ -21,12 +18,12 @@ import {
   instanceIndex,
   texture,
   dot,
-  mx_noise_float,
-  mx_cell_noise_float,
+  normalize,
   mx_fractal_noise_float,
+  mix,
+  smoothstep,
 } from "three/tsl";
 import { SetupMouseCanvas } from "./mouse";
-import { mx_perlin_noise_float } from "three/src/nodes/materialx/MaterialXNoise.js";
 
 const canvas = document.querySelector("canvas");
 
@@ -43,6 +40,16 @@ if (!canvas) {
   document.body.appendChild(renderer.domElement);
 }
 
+const tLoader = new THREE.TextureLoader();
+
+const jungleAmbient = tLoader.load("/jungle_ambient.png");
+const jungleDiffuse = tLoader.load("/jungle_diffuse.png");
+
+jungleAmbient.colorSpace = jungleDiffuse.colorSpace = THREE.SRGBColorSpace;
+
+const JungleAmbientTex = texture(jungleAmbient);
+const JungleDiffuseTex = texture(jungleDiffuse);
+
 // 2. Uniforms synced by SetupMouseCanvas
 const mouseUniform = uniform(new THREE.Vector2(0.5, 0.5));
 const tangentUniform = uniform(new THREE.Vector2(0, 0));
@@ -55,9 +62,6 @@ const MouseSystem = SetupMouseCanvas({
   speedUniform,
   activityUniform,
 });
-
-// document.body.appendChild(MouseSystem.canvas);
-// MouseSystem.canvas.classList.add("mouse-canvas");
 
 const uTime = uniform(0);
 const uResolution = uniform(
@@ -78,8 +82,13 @@ const dirB = instancedArray(CELL_COUNT, "vec2");
 const intA = instancedArray(CELL_COUNT, "float");
 const intB = instancedArray(CELL_COUNT, "float");
 
+// phase: +1 = growing/active, 0 = holding, -1 = backtracking/refilling mask
 const phaseA = instancedArray(CELL_COUNT, "float");
 const phaseB = instancedArray(CELL_COUNT, "float");
+
+// Tracks how long a cell has been active without brush contact
+const ageA = instancedArray(CELL_COUNT, "float");
+const ageB = instancedArray(CELL_COUNT, "float");
 
 const computeInit = Fn(() => {
   const i = instanceIndex;
@@ -92,16 +101,22 @@ const computeInit = Fn(() => {
 
   phaseA.element(i).assign(1.0);
   phaseB.element(i).assign(1.0);
+
+  ageA.element(i).assign(0.0);
+  ageB.element(i).assign(0.0);
 })().compute(CELL_COUNT);
 
-const uDecay = uniform(0.967);
-const uStepLoss = uniform(0.1);
-const uAlignThresh = uniform(0.15);
-const uBacktrackThreshold = uniform(0.03);
-const uBacktrackRate = uniform(0.01);
+// Energy lost when pulling from a neighbor (cand = nInt * (1 - uStepLoss))
+const uStepLoss = uniform(0.2);
+// Min dot(nDir, toMe) required to pull from a neighbor
+const uAlignThresh = uniform(0.98);
+// Seconds before an un-brushed cell starts backtracking
+const uRetractDelay = uniform(0.6);
+// Fixed amount subtracted per step while backtracking (phase < 0)
+const uBacktrackRate = uniform(0.04);
 
 // Builds one ping-pong pass reading from (*In) and writing to (*Out)
-const makeFieldKernel = (dIn, iIn, pIn, dOut, iOut, pOut) =>
+const makeFieldKernel = (dIn, iIn, pIn, aIn, dOut, iOut, pOut, aOut) =>
   Fn(() => {
     const i = instanceIndex;
     const gx = i.mod(int(GRID_W));
@@ -114,6 +129,7 @@ const makeFieldKernel = (dIn, iIn, pIn, dOut, iOut, pOut) =>
     const curDir = dIn.element(i).toVar("curDir");
     const intensity = clamp(iIn.element(i), 0.0, 1.0).toVar("intensity");
     const phase = pIn.element(i).toVar("phase");
+    const age = aIn.element(i).toVar("age");
 
     // 1. Pull from 8 neighbors (vector points FROM neighbor TO current cell)
     const offsets = [
@@ -149,50 +165,71 @@ const makeFieldKernel = (dIn, iIn, pIn, dOut, iOut, pOut) =>
         intensity.assign(cand);
         curDir.assign(nDir);
         phase.assign(1.0);
+        age.assign(0.0);
       });
     }
 
-    // 2. Brush injection with a per-cell, per-frame random direction
+    // 2. Brush injection (no multiplicative decay)
     const sample = uMouseTex.sample(cellUv);
     const brush = sample.r.mul(activityUniform);
 
-
-    const rand01 = mx_fractal_noise_float(cellUv.mul(10));
-    const angle = rand01.mul(3.1415926);
+    const rand01 = mx_fractal_noise_float(cellUv.mul(10.0));
+    const angle = rand01.mul(3.1415926 * 0.5);
     const randDir = vec2(cos(angle), sin(angle));
 
-    If(brush.greaterThan(0.05), () => {
+    const hitBrush = brush.greaterThan(0.05);
+    If(hitBrush, () => {
       curDir.assign(randDir);
       intensity.assign(max(intensity, brush));
       phase.assign(1.0);
+      age.assign(0.0);
     });
 
-    // 3. Decay & backtrack flip
-    intensity.assign(clamp(intensity.mul(uDecay), 0.0, 1.0));
+    // 3. No decay: hold for uRetractDelay, then backtrack back to 0
+    If(hitBrush.not().and(intensity.greaterThan(0.0001)), () => {
+      age.addAssign(float(1.0 / 60.0));
 
-    If(
-      phase.greaterThan(0.0).and(intensity.lessThan(uBacktrackThreshold)),
-      () => {
+      If(phase.greaterThan(0.0).and(age.greaterThan(uRetractDelay)), () => {
         phase.assign(-1.0);
-      },
-    );
+      });
 
-    If(phase.lessThan(0.0), () => {
-      intensity.assign(max(0.0, intensity.sub(uBacktrackRate)));
-      If(intensity.lessThanEqual(0.0001), () => {
-        curDir.assign(vec2(0.0, 0.0));
-        phase.assign(1.0);
+      If(phase.lessThan(0.0), () => {
+        intensity.assign(max(0.0, intensity.sub(uBacktrackRate)));
+        If(intensity.lessThanEqual(0.0001), () => {
+          intensity.assign(0.0);
+          curDir.assign(vec2(0.0, 0.0));
+          phase.assign(1.0);
+          age.assign(0.0);
+        });
       });
     });
 
     dOut.element(i).assign(curDir);
-    // iOut.element(i).assign(rand01);
     iOut.element(i).assign(intensity);
     pOut.element(i).assign(phase);
+    aOut.element(i).assign(age);
   })().compute(CELL_COUNT);
 
-const computeStepA = makeFieldKernel(dirA, intA, phaseA, dirB, intB, phaseB);
-const computeStepB = makeFieldKernel(dirB, intB, phaseB, dirA, intA, phaseA);
+const computeStepA = makeFieldKernel(
+  dirA,
+  intA,
+  phaseA,
+  ageA,
+  dirB,
+  intB,
+  phaseB,
+  ageB,
+);
+const computeStepB = makeFieldKernel(
+  dirB,
+  intB,
+  phaseB,
+  ageB,
+  dirA,
+  intA,
+  phaseA,
+  ageA,
+);
 
 // 4. TSL Material Pattern reading from the latest ping-pong buffer
 const material = new THREE.MeshBasicNodeMaterial();
@@ -205,33 +242,22 @@ const renderPattern = Fn(() => {
   const cellIndex = gy.mul(int(GRID_W)).add(gx);
 
   const useB = uBufferFlip.greaterThan(0.5);
-  const cellDir = select(
-    useB,
-    dirB.element(cellIndex),
-    dirA.element(cellIndex),
-  ).toVar("cellDir");
   const sampledIntensity = clamp(
     select(useB, intB.element(cellIndex), intA.element(cellIndex)),
     0.0,
     1.0,
   ).toVar("sampledIntensity");
 
-  const dirSq = dot(cellDir, cellDir).toVar("dirSq");
-  const safeDir = select(
-    dirSq.greaterThan(0.0001),
-    normalize(cellDir),
-    vec2(0.0, 0.0),
-  );
+  const jungleAmb = JungleAmbientTex.sample(st);
+  const jungleDiff = JungleDiffuseTex.sample(st);
 
-  const dirX = clamp(safeDir.x.mul(0.5).add(0.5), 0.0, 1.0).mul(
-    sampledIntensity,
-  );
-  const dirY = clamp(safeDir.y.mul(0.5).add(0.5), 0.0, 1.0).mul(
-    sampledIntensity,
-  );
+  // 0 = ambient mask (default), 1 = revealed diffuse trail
+  const revealMask = smoothstep(0.0, 0.2, sampledIntensity);
 
-  const r = max(sampledIntensity, dirX.mul(0.25));
-  return vec4(r, 0,0, 1.0);
+  return vec4(
+    mix(jungleAmb.rgb, jungleDiff.rgb, revealMask),
+    mix(jungleAmb.a, jungleDiff.a, revealMask),
+  );
 });
 
 material.colorNode = renderPattern();
