@@ -22,6 +22,7 @@ import {
   mx_fractal_noise_float,
   mix,
   smoothstep,
+  min,
 } from "three/tsl";
 import { SetupMouseCanvas } from "./mouse";
 
@@ -148,25 +149,11 @@ const makeFieldKernel = (dIn, iIn, pIn, aIn, dOut, iOut, pOut, aOut) =>
       const ny = clamp(gy.add(int(oy)), int(0), int(GRID_H - 1));
       const nIdx = ny.mul(int(GRID_W)).add(nx);
 
-      const nPhase = pIn.element(nIdx);
       const nInt = iIn.element(nIdx);
-      const nDir = dIn.element(nIdx);
 
-      const toMe = normalize(
-        vec2(float(-ox), float(-oy)).add(vec2(1e-5, 1e-5)),
-      );
-      const pulling = nPhase
-        .greaterThan(0.0)
-        .and(nInt.greaterThan(0.05))
-        .and(dot(nDir, toMe).greaterThan(uAlignThresh));
-      const cand = nInt.mul(float(1.0).sub(uStepLoss));
-
-      If(pulling.and(cand.greaterThan(intensity)), () => {
-        intensity.assign(cand);
-        curDir.assign(nDir);
-        phase.assign(1.0);
-        age.assign(0.0);
-      });
+      intensity.assign(
+        min(intensity.mul(1.2),nInt)
+      )
     }
 
     // 2. Brush injection (no multiplicative decay)
@@ -174,8 +161,8 @@ const makeFieldKernel = (dIn, iIn, pIn, aIn, dOut, iOut, pOut, aOut) =>
     const brush = sample.r.mul(activityUniform);
 
     const rand01 = mx_fractal_noise_float(cellUv.mul(10.0));
-    const angle = rand01.mul(3.1415926 * 0.5);
-    const randDir = vec2(cos(angle), sin(angle));
+    const rand02 = mx_fractal_noise_float(cellUv.mul(10.0).add(2));
+    const randDir = vec2(rand01.mul(2).sub(1), rand02.mul(2).sub(1));
 
     const hitBrush = brush.greaterThan(0.05);
     If(hitBrush, () => {
@@ -185,24 +172,7 @@ const makeFieldKernel = (dIn, iIn, pIn, aIn, dOut, iOut, pOut, aOut) =>
       age.assign(0.0);
     });
 
-    // 3. No decay: hold for uRetractDelay, then backtrack back to 0
-    If(hitBrush.not().and(intensity.greaterThan(0.0001)), () => {
-      age.addAssign(float(1.0 / 60.0));
 
-      If(phase.greaterThan(0.0).and(age.greaterThan(uRetractDelay)), () => {
-        phase.assign(-1.0);
-      });
-
-      If(phase.lessThan(0.0), () => {
-        intensity.assign(max(0.0, intensity.sub(uBacktrackRate)));
-        If(intensity.lessThanEqual(0.0001), () => {
-          intensity.assign(0.0);
-          curDir.assign(vec2(0.0, 0.0));
-          phase.assign(1.0);
-          age.assign(0.0);
-        });
-      });
-    });
 
     dOut.element(i).assign(curDir);
     iOut.element(i).assign(intensity);
