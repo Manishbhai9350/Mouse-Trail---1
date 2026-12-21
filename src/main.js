@@ -72,8 +72,8 @@ const uMouseTex = texture(MouseSystem.texture);
 
 const uBufferFlip = uniform(0);
 
-const GRID_W = 512;
-const GRID_H = 512;
+const GRID_W = 512 * 2;
+const GRID_H = 512 * 2;
 const CELL_COUNT = GRID_W * GRID_H;
 
 // 3. Ping-Pong GPU Storage Buffers
@@ -115,6 +115,10 @@ const uAlignThresh = uniform(0.98);
 const uRetractDelay = uniform(0.6);
 // Fixed amount subtracted per step while backtracking (phase < 0)
 const uBacktrackRate = uniform(0.04);
+// Decay Rate
+const uDecay = uniform(0.975);
+// Blend Threshold
+const uBlendThreshold = uniform(.3);
 
 // Builds one ping-pong pass reading from (*In) and writing to (*Out)
 const makeFieldKernel = (dIn, iIn, pIn, aIn, dOut, iOut, pOut, aOut) =>
@@ -151,9 +155,11 @@ const makeFieldKernel = (dIn, iIn, pIn, aIn, dOut, iOut, pOut, aOut) =>
 
       const nInt = iIn.element(nIdx);
 
-      intensity.assign(
-        min(intensity.mul(1.2),nInt)
-      )
+      If(intensity.lessThan(uBlendThreshold),() => {
+        intensity.assign(
+          min(intensity,nInt)
+        )
+      })
     }
 
     // 2. Brush injection (no multiplicative decay)
@@ -164,7 +170,7 @@ const makeFieldKernel = (dIn, iIn, pIn, aIn, dOut, iOut, pOut, aOut) =>
     const rand02 = mx_fractal_noise_float(cellUv.mul(10.0).add(2));
     const randDir = vec2(rand01.mul(2).sub(1), rand02.mul(2).sub(1));
 
-    const hitBrush = brush.greaterThan(0.05);
+    const hitBrush = brush.greaterThan(0.05).and(brush.greaterThan(intensity));
     If(hitBrush, () => {
       curDir.assign(randDir);
       intensity.assign(max(intensity, brush));
@@ -175,7 +181,7 @@ const makeFieldKernel = (dIn, iIn, pIn, aIn, dOut, iOut, pOut, aOut) =>
 
 
     dOut.element(i).assign(curDir);
-    iOut.element(i).assign(intensity);
+    iOut.element(i).assign(intensity.mul(uDecay));
     pOut.element(i).assign(phase);
     aOut.element(i).assign(age);
   })().compute(CELL_COUNT);
@@ -222,7 +228,7 @@ const renderPattern = Fn(() => {
   const jungleDiff = JungleDiffuseTex.sample(st);
 
   // 0 = ambient mask (default), 1 = revealed diffuse trail
-  const revealMask = smoothstep(0.0, 0.2, sampledIntensity);
+  const revealMask = smoothstep(0.2, 0.24, sampledIntensity);
 
   return vec4(
     mix(jungleAmb.rgb, jungleDiff.rgb, revealMask),
