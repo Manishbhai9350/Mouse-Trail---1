@@ -94,8 +94,8 @@ const ageB = instancedArray(CELL_COUNT, "float");
 const computeInit = Fn(() => {
   const i = instanceIndex;
 
-  dirA.element(i).assign(vec2(0.0, 0.0));
-  dirB.element(i).assign(vec2(0.0, 0.0));
+  dirA.element(i).assign(vec2(0, 0));
+  dirB.element(i).assign(vec2(0, 0));
 
   intA.element(i).assign(0.0);
   intB.element(i).assign(0.0);
@@ -166,13 +166,9 @@ const makeFieldKernel = (dIn, iIn, pIn, aIn, dOut, iOut, pOut, aOut) =>
     const sample = uMouseTex.sample(cellUv);
     const brush = sample.r.mul(activityUniform);
 
-    const rand01 = mx_fractal_noise_float(cellUv.mul(10.0));
-    const rand02 = mx_fractal_noise_float(cellUv.mul(10.0).add(2));
-    const randDir = vec2(rand01.mul(2).sub(1), rand02.mul(2).sub(1));
-
     const hitBrush = brush.greaterThan(0.05).and(brush.greaterThan(intensity));
     If(hitBrush, () => {
-      curDir.assign(randDir);
+      curDir.assign(mouseUniform);
       intensity.assign(max(intensity, brush));
       phase.assign(1.0);
       age.assign(0.0);
@@ -217,6 +213,9 @@ const renderPattern = Fn(() => {
   const gy = clamp(int(st.y.mul(float(GRID_H))), int(0), int(GRID_H - 1));
   const cellIndex = gy.mul(int(GRID_W)).add(gx);
 
+  const cellDirection = dirB.element(cellIndex)
+
+
   const useB = uBufferFlip.greaterThan(0.5);
   const sampledIntensity = clamp(
     select(useB, intB.element(cellIndex), intA.element(cellIndex)),
@@ -224,16 +223,20 @@ const renderPattern = Fn(() => {
     1.0,
   ).toVar("sampledIntensity");
 
-  const jungleAmb = JungleAmbientTex.sample(st);
-  const jungleDiff = JungleDiffuseTex.sample(st);
-
-  // 0 = ambient mask (default), 1 = revealed diffuse trail
   const revealMask = smoothstep(0.2, 0.24, sampledIntensity);
 
-  return vec4(
-    mix(jungleAmb.rgb, jungleDiff.rgb, revealMask),
-    mix(jungleAmb.a, jungleDiff.a, revealMask),
-  );
+  const uvOffset = cellDirection.normalize().mul(0)
+
+  const jungleAmb = JungleAmbientTex.sample(uv().add(vec2(uvOffset.x.mul(.0),0)));
+  const jungleDiff = JungleDiffuseTex.sample(st);
+
+  // return vec4(cellDirection,0,1)
+  return jungleAmb;
+
+  // return vec4(
+  //   mix(jungleAmb.rgb, jungleDiff.rgb, revealMask),
+  //   mix(jungleAmb.a, jungleDiff.a, revealMask),
+  // );
 });
 
 material.colorNode = renderPattern();
